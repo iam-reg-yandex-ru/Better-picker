@@ -13,6 +13,7 @@ import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.text.DateFormat;
@@ -21,6 +22,7 @@ import java.util.List;
 
 public final class MainActivity extends Activity {
     private TextView status;
+    private TextView logView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -38,50 +40,45 @@ public final class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.setPadding(dp(24), dp(44), dp(24), dp(24));
+        root.setPadding(dp(16), dp(28), dp(16), dp(16));
         root.setBackgroundColor(Color.rgb(16, 17, 20));
 
-        TextView title = text("Better Picker", 30, Color.rgb(241, 243, 244));
+        TextView title = text("Better Picker", 26, Color.rgb(241, 243, 244));
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         root.addView(title);
 
-        TextView subtitle = text(
-                "Automatically switches Android DocumentsUI to Modified (newest first) when the picker opens.",
-                16, Color.rgb(189, 193, 198));
-        subtitle.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(10);
-        root.addView(subtitle, subLp);
-
-        status = text("", 17, Color.rgb(241, 243, 244));
+        status = text("", 15, Color.rgb(241, 243, 244));
         status.setGravity(Gravity.CENTER);
-        status.setPadding(dp(18), dp(18), dp(18), dp(18));
+        status.setPadding(dp(12), dp(12), dp(12), dp(12));
         status.setBackgroundColor(Color.rgb(34, 37, 43));
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusLp.topMargin = dp(28);
+        statusLp.topMargin = dp(12);
         root.addView(status, statusLp);
 
         Button settings = new Button(this);
         settings.setText("Accessibility settings");
         settings.setAllCaps(false);
-        settings.setTextSize(16);
+        settings.setTextSize(15);
         settings.setOnClickListener(v ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         LinearLayout.LayoutParams buttonLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(58));
-        buttonLp.topMargin = dp(18);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+        buttonLp.topMargin = dp(10);
         root.addView(settings, buttonLp);
 
-        TextView note = text(
-                "No overlay, storage permission, network permission, or navigation control. On Pixel Android 16 it uses the native More options → Sort by… → Modified (newest first) controls.",
-                14, Color.rgb(154, 160, 166));
-        note.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        noteLp.topMargin = dp(24);
-        root.addView(note, noteLp);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        scrollLp.topMargin = dp(10);
+        root.addView(scroll, scrollLp);
+
+        logView = text("", 11, Color.rgb(189, 193, 198));
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setPadding(dp(10), dp(10), dp(10), dp(10));
+        logView.setBackgroundColor(Color.rgb(22, 24, 28));
+        scroll.addView(logView, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         return root;
     }
@@ -90,11 +87,13 @@ public final class MainActivity extends Activity {
         boolean enabled = isServiceEnabled();
         long lastSuccess = getSharedPreferences("runtime", MODE_PRIVATE)
                 .getLong("last_success_ms", 0L);
+        String log = getSharedPreferences("runtime", MODE_PRIVATE)
+                .getString("diag_log", "(лог пуст)");
 
         StringBuilder value = new StringBuilder(enabled
-                ? "Modified sort automation  ON ✓"
-                : "Modified sort automation  OFF");
-        value.append("\n\nLast successful change: ");
+                ? "Automation ON ✓"
+                : "Automation OFF (включите в спец. возможностях)");
+        value.append("\nLast success: ");
         if (lastSuccess == 0L) {
             value.append("never");
         } else {
@@ -102,6 +101,7 @@ public final class MainActivity extends Activity {
                     DateFormat.SHORT, DateFormat.MEDIUM).format(new Date(lastSuccess)));
         }
         status.setText(value.toString());
+        logView.setText(log);
     }
 
     private boolean isServiceEnabled() {
