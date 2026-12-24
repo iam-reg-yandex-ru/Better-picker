@@ -2,6 +2,7 @@ package com.mekromn.betterpicker;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Rect;
 import android.os.Handler;
@@ -11,7 +12,9 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -28,7 +31,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
     private static final int LOCATION_RECENTS = 1;
     private static final int LOCATION_NORMAL = 2;
 
-    private static final long ACTION_WINDOW_MS = 4000;
+    private static final long ACTION_WINDOW_MS = 5000;
     private static final int MAX_LOCATION_PROBES = 15;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -54,6 +57,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        diag("SERVICE_CONNECTED");
         resetSession();
     }
 
@@ -62,19 +66,35 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         if (event == null) return;
 
         CharSequence pkgCs = event.getPackageName();
-        if (pkgCs == null || !isDocumentsUi(pkgCs.toString())) return;
+        if (pkgCs == null) return;
         String pkg = pkgCs.toString();
+
+        if (!isDocumentsUi(pkg)) return;
 
         if (phase == IDLE) {
             beginSession(pkg);
         }
 
-        if (phase == APPLIED || phase == ABORTED) return;
+        if (phase == APPLIED) return;
+
+        if (phase == ABORTED) {
+            // Если открылось новое окно/диалог — даём сессии шанс перезапуститься
+            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                beginSession(pkg);
+            }
+            return;
+        }
 
         if (isActionPhase(phase)
                 && event.getEventType() == AccessibilityEvent.TYPE_VIEW_CLICKED
                 && !isOurOwnClickEvent(event)) {
-            abortForSession();
+            diag("USER_CLICK -> reset action window");
+            // Не убиваем сессию насовсем, просто возвращаемся к ожиданию
+            phase = WAIT_LOCATION;
+            actionWindowStartedMs = 0;
+            retryAttempt = 0;
+            retryScheduled = false;
+            evaluateLocation();
             return;
         }
 
@@ -87,6 +107,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
     @Override
     public void onInterrupt() {
+        diag("SERVICE_INTERRUPT");
         resetSession();
     }
 
@@ -104,6 +125,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         ownClickLabel = null;
         documentsPackage = pkg;
         loadDocumentsUiLabels(pkg);
+        diag("BEGIN pkg=" + pkg + " recents=" + localizedRecents);
         handler.removeCallbacksAndMessages(null);
         scheduleSessionPresenceCheck(generation, 500);
         evaluateLocation();
@@ -114,12 +136,14 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
         int location = detectCurrentLocation();
         if (location == LOCATION_RECENTS) {
+            diag("LOCATION=RECENTS");
             locationProbeScheduled = false;
             locationProbeAttempt = 0;
             return;
         }
 
         if (location == LOCATION_NORMAL) {
+            diag("LOCATION=NORMAL");
             armSortForCurrentLocation();
             return;
         }
@@ -146,6 +170,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         if (!isActionPhase(phase)) return;
 
         if (actionWindowExpired()) {
+            diag("TIMEOUT phase=" + phase);
             abortForSession();
             return;
         }
@@ -156,22 +181,32 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             return;
         }
 
-        if (detectCurrentLocation() == LOCATION_RECENTS) {
-            phase = WAIT_LOCATION;
-            actionWindowStartedMs = 0;
-            retryAttempt = 0;
-            retryScheduled = false;
-            return;
-        }
-
         for (AccessibilityNodeInfo root : roots) {
             if (isAlreadyModifiedNewest(root)) {
+                diag("ALREADY_MODIFIED");
                 markApplied(false);
                 return;
             }
         }
 
         if (phase == FIND_ENTRY) {
+            // 1. Если меню уже открыто вручную и виден пункт "Сортировать..." — сразу туда
+            AccessibilityNodeInfo openSort = null;
+            for (AccessibilityNodeInfo root : roots) {
+                openSort = findSortMenuEntry(root);
+                if (openSort != null) break;
+            }
+            if (openSort != null) {
+                if (clickNode(openSort)) {
+                    diag("CLICK_SORT_ENTRY (already open)");
+                    phase = FIND_MODIFIED;
+                    retryAttempt = 0;
+                    scheduleRetry();
+                    return;
+                }
+            }
+
+            // 2. Прямая кнопка сортировки
             AccessibilityNodeInfo directSort = null;
             for (AccessibilityNodeInfo root : roots) {
                 directSort = firstById(root,
@@ -187,12 +222,14 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 if (directSort != null) break;
             }
             if (clickNode(directSort)) {
+                diag("CLICK_DIRECT_SORT");
                 phase = FIND_MODIFIED;
                 retryAttempt = 0;
                 scheduleRetry();
                 return;
             }
 
+            // 3. Кнопка overflow (⋮) по ID / тексту
             AccessibilityNodeInfo overflow = null;
             for (AccessibilityNodeInfo root : roots) {
                 overflow = firstById(root,
@@ -210,13 +247,24 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 }
                 if (overflow != null) break;
             }
+
+            // 4. Геометрический fallback: крайняя правая кликабельная кнопка в верхней панели
+            if (overflow == null) {
+                PrimaryWindow primary = getPrimaryDocumentsUiWindow();
+                if (primary != null && primary.root != null) {
+                    overflow = findTopRightOverflow(primary.root);
+                }
+            }
+
             if (clickNode(overflow)) {
+                diag("CLICK_OVERFLOW id=" + (overflow == null ? "geo" : overflow.getViewIdResourceName()));
                 phase = FIND_SORT_ENTRY;
                 retryAttempt = 0;
                 scheduleRetry();
                 return;
             }
 
+            diag("NO_OVERFLOW_FOUND");
             scheduleRetry();
             return;
         }
@@ -224,24 +272,17 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         if (phase == FIND_SORT_ENTRY) {
             AccessibilityNodeInfo sortEntry = null;
             for (AccessibilityNodeInfo root : roots) {
-                sortEntry = findExact(root,
-                        "Sort by...", "Sort by…", "Sort by",
-                        "Сортировать...", "Сортировать…", "Сортировать", "Сортировка");
-                if (sortEntry == null) {
-                    sortEntry = firstById(root,
-                            "com.google.android.documentsui:id/menu_sort",
-                            "com.android.documentsui:id/menu_sort",
-                            "com.google.android.documentsui:id/option_menu_sort",
-                            "com.android.documentsui:id/option_menu_sort");
-                }
+                sortEntry = findSortMenuEntry(root);
                 if (sortEntry != null) break;
             }
             if (clickNode(sortEntry)) {
+                diag("CLICK_SORT_ENTRY label=" + nodeLabel(sortEntry));
                 phase = FIND_MODIFIED;
                 retryAttempt = 0;
                 scheduleRetry();
                 return;
             }
+            diag("NO_SORT_ENTRY_FOUND");
             scheduleRetry();
             return;
         }
@@ -253,10 +294,73 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 if (modified != null) break;
             }
             if (clickNode(modified)) {
+                diag("CLICK_MODIFIED label=" + nodeLabel(modified));
                 markApplied(true);
                 return;
             }
+            diag("NO_MODIFIED_FOUND");
             scheduleRetry();
+        }
+    }
+
+    private AccessibilityNodeInfo findSortMenuEntry(AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo n = findExact(root,
+                "Sort by...", "Sort by…", "Sort by",
+                "Сортировать...", "Сортировать…", "Сортировать", "Сортировка",
+                "Сортировать по...", "Сортировать по…", "Сортировать по");
+        if (n != null) return n;
+        n = firstById(root,
+                "com.google.android.documentsui:id/menu_sort",
+                "com.android.documentsui:id/menu_sort",
+                "com.google.android.documentsui:id/option_menu_sort",
+                "com.android.documentsui:id/option_menu_sort");
+        if (n != null) return n;
+        return findClickableContaining(root, "сортировать");
+    }
+
+    private AccessibilityNodeInfo findTopRightOverflow(AccessibilityNodeInfo root) {
+        Rect rootRect = new Rect();
+        root.getBoundsInScreen(rootRect);
+        if (rootRect.width() <= 0 || rootRect.height() <= 0) return null;
+
+        int maxTop = rootRect.top + (int) (rootRect.height() * 0.18);
+        int minRight = rootRect.left + (int) (rootRect.width() * 0.75);
+
+        List<AccessibilityNodeInfo> candidates = new ArrayList<>();
+        collectTopRightClickable(root, rootRect, maxTop, minRight, candidates);
+
+        AccessibilityNodeInfo best = null;
+        int bestRight = -1;
+        for (AccessibilityNodeInfo c : candidates) {
+            Rect r = new Rect();
+            c.getBoundsInScreen(r);
+            if (r.right > bestRight) {
+                bestRight = r.right;
+                best = c;
+            }
+        }
+        return best;
+    }
+
+    private void collectTopRightClickable(
+            AccessibilityNodeInfo node,
+            Rect rootRect,
+            int maxTop,
+            int minRight,
+            List<AccessibilityNodeInfo> out) {
+        if (node == null) return;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+
+        if (node.isClickable() && node.isVisibleToUser() && node.isEnabled()
+                && r.top <= maxTop && r.right >= minRight
+                && r.width() > 0 && r.height() > 0
+                && r.right <= rootRect.right + 10) {
+            out.add(node);
+        }
+
+        for (int i = 0; i < node.getChildCount(); i++) {
+            collectTopRightClickable(node.getChild(i), rootRect, maxTop, minRight, out);
         }
     }
 
@@ -297,7 +401,9 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
     private int detectCurrentLocation() {
         PrimaryWindow primary = getPrimaryDocumentsUiWindow();
-        if (primary == null) return LOCATION_UNKNOWN;
+        if (primary == null) {
+            return LOCATION_UNKNOWN;
+        }
 
         String title = "";
         if (primary.root != null) {
@@ -431,6 +537,9 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 "Сначала новые");
         if (node != null) return node;
 
+        node = findClickableContaining(root, "изменениям (с новых)");
+        if (node != null) return node;
+
         node = firstById(root,
                 "com.google.android.documentsui:id/menu_sort_date",
                 "com.android.documentsui:id/menu_sort_date");
@@ -457,6 +566,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         locationProbeScheduled = false;
         actionWindowStartedMs = 0;
         clearOwnClickMarker();
+        diag("APPLIED changed=" + changed);
 
         if (changed) {
             getSharedPreferences("runtime", MODE_PRIVATE)
@@ -473,6 +583,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         locationProbeScheduled = false;
         actionWindowStartedMs = 0;
         clearOwnClickMarker();
+        diag("ABORTED");
     }
 
     private void scheduleLocationProbe() {
@@ -548,6 +659,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             } else {
                 exitMisses++;
                 if (exitMisses >= 2) {
+                    diag("SESSION_END");
                     resetSession();
                 } else {
                     scheduleSessionPresenceCheck(expectedGeneration, 120);
@@ -694,6 +806,24 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         return null;
     }
 
+    private static AccessibilityNodeInfo findClickableContaining(
+            AccessibilityNodeInfo root, String needle) {
+        if (root == null) return null;
+        String normNeedle = normalize(needle);
+        String hay = normalize((root.getText() == null ? "" : root.getText().toString())
+                + " " + (root.getContentDescription() == null
+                ? "" : root.getContentDescription().toString()));
+        if (!normNeedle.isEmpty() && hay.contains(normNeedle)) {
+            AccessibilityNodeInfo clickable = clickableAncestor(root);
+            if (clickable != null && clickable.isVisibleToUser()) return clickable;
+        }
+        for (int i = 0; i < root.getChildCount(); i++) {
+            AccessibilityNodeInfo hit = findClickableContaining(root.getChild(i), needle);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
     private static boolean matchesAnyLabel(AccessibilityNodeInfo node, String... labels) {
         if (node == null) return false;
         String text = normalize(node.getText() == null ? "" : node.getText().toString());
@@ -750,6 +880,19 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 .replace("\u2026", "...");
         s = s.toLowerCase(Locale.ROOT);
         return s.replaceAll("\\s+", " ");
+    }
+
+    private void diag(String msg) {
+        try {
+            SharedPreferences sp = getSharedPreferences("runtime", MODE_PRIVATE);
+            String old = sp.getString("diag_log", "");
+            String time = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date());
+            String neu = old + time + " " + msg + "\n";
+            if (neu.length() > 5000) {
+                neu = neu.substring(neu.length() - 5000);
+            }
+            sp.edit().putString("diag_log", neu).apply();
+        } catch (Exception ignored) { }
     }
 
     private void resetSession() {
