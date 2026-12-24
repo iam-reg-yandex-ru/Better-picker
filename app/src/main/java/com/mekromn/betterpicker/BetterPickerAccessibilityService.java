@@ -11,6 +11,7 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -27,9 +28,8 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
     private static final int LOCATION_RECENTS = 1;
     private static final int LOCATION_NORMAL = 2;
 
-    // A sort attempt only gets a short window immediately after a real folder/root appears.
-    // If it cannot finish here, it stands down rather than fighting the user later.
-    private static final long ACTION_WINDOW_MS = 1400;
+    private static final long ACTION_WINDOW_MS = 4000;
+    private static final int MAX_LOCATION_PROBES = 15;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -71,8 +71,6 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
         if (phase == APPLIED || phase == ABORTED) return;
 
-        // Once a real folder is visible, the user's own click always wins. We only ignore the
-        // click event that corresponds to an ACTION_CLICK we just issued ourselves.
         if (isActionPhase(phase)
                 && event.getEventType() == AccessibilityEvent.TYPE_VIEW_CLICKED
                 && !isOurOwnClickEvent(event)) {
@@ -116,8 +114,6 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
         int location = detectCurrentLocation();
         if (location == LOCATION_RECENTS) {
-            // Recents has its own useful ordering. Stay completely passive for as long as the
-            // user remains here. Navigation events will call us again when the title changes.
             locationProbeScheduled = false;
             locationProbeAttempt = 0;
             return;
@@ -128,8 +124,6 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             return;
         }
 
-        // Initial activity/title setup can briefly be unknown. Probe quickly without clicking
-        // anything, then fall back to waiting for genuine DocumentsUI navigation events.
         scheduleLocationProbe();
     }
 
@@ -156,13 +150,12 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             return;
         }
 
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
+        List<AccessibilityNodeInfo> roots = getDocumentsUiRoots();
+        if (roots.isEmpty()) {
             scheduleRetry();
             return;
         }
 
-        // Never act if navigation returned to Recents while we were waiting for a transition.
         if (detectCurrentLocation() == LOCATION_RECENTS) {
             phase = WAIT_LOCATION;
             actionWindowStartedMs = 0;
@@ -171,21 +164,27 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             return;
         }
 
-        // If DocumentsUI already remembered the desired order for this normal location, latch
-        // off without opening any menus.
-        if (isAlreadyModifiedNewest(root)) {
-            markApplied(false);
-            return;
+        for (AccessibilityNodeInfo root : roots) {
+            if (isAlreadyModifiedNewest(root)) {
+                markApplied(false);
+                return;
+            }
         }
 
         if (phase == FIND_ENTRY) {
-            AccessibilityNodeInfo directSort = firstById(root,
-                    "com.google.android.documentsui:id/menu_sort",
-                    "com.android.documentsui:id/menu_sort",
-                    "com.google.android.documentsui:id/option_menu_sort",
-                    "com.android.documentsui:id/option_menu_sort");
-            if (directSort == null) {
-                directSort = findExact(root, "Sort by", "Sort by...", "Sort by…");
+            AccessibilityNodeInfo directSort = null;
+            for (AccessibilityNodeInfo root : roots) {
+                directSort = firstById(root,
+                        "com.google.android.documentsui:id/menu_sort",
+                        "com.android.documentsui:id/menu_sort",
+                        "com.google.android.documentsui:id/option_menu_sort",
+                        "com.android.documentsui:id/option_menu_sort");
+                if (directSort == null) {
+                    directSort = findExact(root,
+                            "Sort by", "Sort by...", "Sort by…",
+                            "Сортировать...", "Сортировать…", "Сортировать", "Сортировка");
+                }
+                if (directSort != null) break;
             }
             if (clickNode(directSort)) {
                 phase = FIND_MODIFIED;
@@ -194,12 +193,22 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 return;
             }
 
-            AccessibilityNodeInfo overflow = firstById(root,
-                    "com.google.android.documentsui:id/action_menu_overflow",
-                    "com.android.documentsui:id/action_menu_overflow",
-                    "android:id/action_menu_overflow");
-            if (overflow == null) {
-                overflow = findExact(root, "More options", "More options button");
+            AccessibilityNodeInfo overflow = null;
+            for (AccessibilityNodeInfo root : roots) {
+                overflow = firstById(root,
+                        "com.google.android.documentsui:id/action_menu_overflow",
+                        "com.android.documentsui:id/action_menu_overflow",
+                        "com.google.android.documentsui:id/menu_overflow",
+                        "com.android.documentsui:id/menu_overflow",
+                        "android:id/action_menu_overflow");
+                if (overflow == null) {
+                    overflow = findExact(root,
+                            "More options", "More options button",
+                            "Дополнительные параметры", "Доп. параметры",
+                            "Больше параметров", "Другие параметры",
+                            "Ещё", "Еще", "Меню");
+                }
+                if (overflow != null) break;
             }
             if (clickNode(overflow)) {
                 phase = FIND_SORT_ENTRY;
@@ -213,14 +222,19 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         }
 
         if (phase == FIND_SORT_ENTRY) {
-            AccessibilityNodeInfo sortEntry = findExact(root,
-                    "Sort by...", "Sort by…", "Sort by");
-            if (sortEntry == null) {
-                sortEntry = firstById(root,
-                        "com.google.android.documentsui:id/menu_sort",
-                        "com.android.documentsui:id/menu_sort",
-                        "com.google.android.documentsui:id/option_menu_sort",
-                        "com.android.documentsui:id/option_menu_sort");
+            AccessibilityNodeInfo sortEntry = null;
+            for (AccessibilityNodeInfo root : roots) {
+                sortEntry = findExact(root,
+                        "Sort by...", "Sort by…", "Sort by",
+                        "Сортировать...", "Сортировать…", "Сортировать", "Сортировка");
+                if (sortEntry == null) {
+                    sortEntry = firstById(root,
+                            "com.google.android.documentsui:id/menu_sort",
+                            "com.android.documentsui:id/menu_sort",
+                            "com.google.android.documentsui:id/option_menu_sort",
+                            "com.android.documentsui:id/option_menu_sort");
+                }
+                if (sortEntry != null) break;
             }
             if (clickNode(sortEntry)) {
                 phase = FIND_MODIFIED;
@@ -233,7 +247,11 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         }
 
         if (phase == FIND_MODIFIED) {
-            AccessibilityNodeInfo modified = findModifiedNewest(root);
+            AccessibilityNodeInfo modified = null;
+            for (AccessibilityNodeInfo root : roots) {
+                modified = findModifiedNewest(root);
+                if (modified != null) break;
+            }
             if (clickNode(modified)) {
                 markApplied(true);
                 return;
@@ -242,24 +260,78 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         }
     }
 
+    private List<AccessibilityNodeInfo> getDocumentsUiRoots() {
+        List<AccessibilityNodeInfo> roots = new ArrayList<>();
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null) {
+                for (AccessibilityWindowInfo window : windows) {
+                    if (window == null) continue;
+                    AccessibilityNodeInfo root = window.getRoot();
+                    if (root != null && isDocumentsUiRoot(root)) {
+                        roots.add(root);
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) { }
+
+        AccessibilityNodeInfo active = getRootInActiveWindow();
+        if (active != null && isDocumentsUiRoot(active)) {
+            boolean exists = false;
+            for (AccessibilityNodeInfo root : roots) {
+                if (root.equals(active)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) roots.add(0, active);
+        }
+        return roots;
+    }
+
+    private static boolean isDocumentsUiRoot(AccessibilityNodeInfo root) {
+        if (root == null) return false;
+        CharSequence pkg = root.getPackageName();
+        return pkg != null && isDocumentsUi(pkg.toString());
+    }
+
     private int detectCurrentLocation() {
         PrimaryWindow primary = getPrimaryDocumentsUiWindow();
         if (primary == null) return LOCATION_UNKNOWN;
 
-        String title = clean(primary.title);
-        if (title.isEmpty() && primary.root != null) {
+        String title = "";
+        if (primary.root != null) {
             title = clean(readToolbarTitle(primary.root));
+        }
+        if (title.isEmpty()) {
+            title = clean(primary.title);
         }
         if (title.isEmpty()) return LOCATION_UNKNOWN;
 
         if (isRecentsTitle(title)) return LOCATION_RECENTS;
-        if (isGenericDocumentsTitle(title)) return LOCATION_UNKNOWN;
+
+        if (isGenericDocumentsTitle(title)) {
+            if (primary.root != null) {
+                String sub = clean(readSubtitle(primary.root));
+                if (!sub.isEmpty()) {
+                    if (isRecentsTitle(sub)) return LOCATION_RECENTS;
+                    if (!isGenericDocumentsTitle(sub)) return LOCATION_NORMAL;
+                }
+                if (treeHasLocationHint(primary.root)) return LOCATION_NORMAL;
+            }
+            return LOCATION_UNKNOWN;
+        }
+
         return LOCATION_NORMAL;
     }
 
     private boolean isRecentsTitle(String title) {
         String value = normalize(title);
-        if (value.equals("recent") || value.equals("recents")) return true;
+        if (value.equals("recent") || value.equals("recents")
+                || value.equals("недавние") || value.equals("последние")
+                || value.equals("недавно")) {
+            return true;
+        }
         return localizedRecents != null && value.equals(normalize(localizedRecents));
     }
 
@@ -268,7 +340,8 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         if (value.isEmpty()) return true;
         if (documentsAppLabel != null && value.equals(normalize(documentsAppLabel))) return true;
         if (filesLabel != null && value.equals(normalize(filesLabel))) return true;
-        return value.equals("files") || value.equals("documents");
+        return value.equals("files") || value.equals("documents")
+                || value.equals("файлы") || value.equals("документы");
     }
 
     private String readToolbarTitle(AccessibilityNodeInfo root) {
@@ -277,10 +350,46 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 "com.google.android.documentsui:id/action_bar_title",
                 "com.android.documentsui:id/action_bar_title",
                 "com.google.android.documentsui:id/toolbar_title",
-                "com.android.documentsui:id/toolbar_title");
+                "com.android.documentsui:id/toolbar_title",
+                "com.google.android.documentsui:id/title",
+                "com.android.documentsui:id/title",
+                "com.google.android.documentsui:id/directory_title",
+                "com.android.documentsui:id/directory_title");
         if (node == null) return "";
         CharSequence text = node.getText();
         return text == null ? "" : text.toString();
+    }
+
+    private String readSubtitle(AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo node = firstVisibleById(root,
+                "com.google.android.documentsui:id/subtitle",
+                "com.android.documentsui:id/subtitle",
+                "com.google.android.documentsui:id/breadcrumb",
+                "com.android.documentsui:id/breadcrumb",
+                "com.google.android.documentsui:id/directory_subtitle",
+                "com.android.documentsui:id/directory_subtitle");
+        if (node == null) return "";
+        CharSequence text = node.getText();
+        return text == null ? "" : text.toString();
+    }
+
+    private static boolean treeHasLocationHint(AccessibilityNodeInfo root) {
+        if (root == null) return false;
+        String label = normalize((root.getText() == null ? "" : root.getText().toString())
+                + " " + (root.getContentDescription() == null
+                ? "" : root.getContentDescription().toString()));
+        if (label.contains("на устройстве")
+                || label.contains("on device")
+                || label.contains("внутренняя память")
+                || label.contains("internal storage")
+                || label.contains("sd-карта")
+                || label.contains("sd card")) {
+            return true;
+        }
+        for (int i = 0; i < root.getChildCount(); i++) {
+            if (treeHasLocationHint(root.getChild(i))) return true;
+        }
+        return false;
     }
 
     private PrimaryWindow getPrimaryDocumentsUiWindow() {
@@ -313,7 +422,13 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
     }
 
     private AccessibilityNodeInfo findModifiedNewest(AccessibilityNodeInfo root) {
-        AccessibilityNodeInfo node = findExact(root, "Modified (newest first)");
+        AccessibilityNodeInfo node = findExact(root,
+                "Modified (newest first)",
+                "изменениям (с новых)",
+                "Изменениям (с новых)",
+                "По дате изменения (сначала новые)",
+                "Дата изменения (сначала новые)",
+                "Сначала новые");
         if (node != null) return node;
 
         node = firstById(root,
@@ -321,13 +436,18 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 "com.android.documentsui:id/menu_sort_date");
         if (node != null) return node;
 
-        return findExact(root, "By date modified", "Date modified");
+        return findExact(root,
+                "By date modified", "Date modified",
+                "По дате изменения", "Дата изменения");
     }
 
     private boolean isAlreadyModifiedNewest(AccessibilityNodeInfo root) {
         return treeContains(root,
                 "Sorted by Modified (newest first)",
-                "Sorted by By date modified");
+                "Sorted by By date modified",
+                "Сортировка: по дате изменения (сначала новые)",
+                "Сортировка: изменениям (с новых)",
+                "Упорядочено по дате изменения (сначала новые)");
     }
 
     private void markApplied(boolean changed) {
@@ -356,7 +476,8 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
     }
 
     private void scheduleLocationProbe() {
-        if (phase != WAIT_LOCATION || locationProbeScheduled || locationProbeAttempt >= 9) return;
+        if (phase != WAIT_LOCATION || locationProbeScheduled
+                || locationProbeAttempt >= MAX_LOCATION_PROBES) return;
         final int expectedGeneration = generation;
         final long delayMs = locationProbeDelay(locationProbeAttempt++);
         locationProbeScheduled = true;
@@ -377,7 +498,9 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             case 5: return 96;
             case 6: return 144;
             case 7: return 220;
-            default: return 320;
+            case 8: return 320;
+            case 9: return 450;
+            default: return 600;
         }
     }
 
@@ -453,7 +576,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
         ownClickViewId = node.getViewIdResourceName();
         ownClickLabel = nodeLabel(node);
-        ownClickValidUntilMs = SystemClock.uptimeMillis() + 500;
+        ownClickValidUntilMs = SystemClock.uptimeMillis() + 1000;
         boolean clicked = node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
         if (!clicked) clearOwnClickMarker();
         return clicked;
@@ -464,16 +587,21 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         AccessibilityNodeInfo source = event.getSource();
         if (source == null) return false;
 
-        String sourceId = source.getViewIdResourceName();
-        if (ownClickViewId != null && ownClickViewId.equals(sourceId)) {
-            clearOwnClickMarker();
-            return true;
-        }
+        AccessibilityNodeInfo current = source;
+        for (int i = 0; current != null && i < 4; i++) {
+            String sourceId = current.getViewIdResourceName();
+            if (ownClickViewId != null && ownClickViewId.equals(sourceId)) {
+                clearOwnClickMarker();
+                return true;
+            }
 
-        String sourceLabel = nodeLabel(source);
-        if (ownClickLabel != null && !ownClickLabel.isEmpty() && ownClickLabel.equals(sourceLabel)) {
-            clearOwnClickMarker();
-            return true;
+            String sourceLabel = nodeLabel(current);
+            if (ownClickLabel != null && !ownClickLabel.isEmpty()
+                    && normalize(ownClickLabel).equals(normalize(sourceLabel))) {
+                clearOwnClickMarker();
+                return true;
+            }
+            current = current.getParent();
         }
         return false;
     }
@@ -554,14 +682,9 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             AccessibilityNodeInfo root, String... labels) {
         if (root == null) return null;
 
-        CharSequence text = root.getText();
-        CharSequence desc = root.getContentDescription();
-        for (String label : labels) {
-            if ((text != null && label.contentEquals(text))
-                    || (desc != null && label.contentEquals(desc))) {
-                AccessibilityNodeInfo clickable = clickableAncestor(root);
-                if (clickable != null && clickable.isVisibleToUser()) return clickable;
-            }
+        if (matchesAnyLabel(root, labels)) {
+            AccessibilityNodeInfo clickable = clickableAncestor(root);
+            if (clickable != null && clickable.isVisibleToUser()) return clickable;
         }
 
         for (int i = 0; i < root.getChildCount(); i++) {
@@ -571,15 +694,27 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         return null;
     }
 
+    private static boolean matchesAnyLabel(AccessibilityNodeInfo node, String... labels) {
+        if (node == null) return false;
+        String text = normalize(node.getText() == null ? "" : node.getText().toString());
+        String desc = normalize(node.getContentDescription() == null
+                ? "" : node.getContentDescription().toString());
+        for (String label : labels) {
+            String norm = normalize(label);
+            if (norm.isEmpty()) continue;
+            if (text.equals(norm) || desc.equals(norm)) return true;
+        }
+        return false;
+    }
+
     private static boolean treeContains(AccessibilityNodeInfo root, String... needles) {
         if (root == null) return false;
-        CharSequence text = root.getText();
-        CharSequence desc = root.getContentDescription();
+        String hay = normalize((root.getText() == null ? "" : root.getText().toString())
+                + " " + (root.getContentDescription() == null
+                ? "" : root.getContentDescription().toString()));
         for (String needle : needles) {
-            if ((text != null && text.toString().contains(needle))
-                    || (desc != null && desc.toString().contains(needle))) {
-                return true;
-            }
+            String norm = normalize(needle);
+            if (!norm.isEmpty() && hay.contains(norm)) return true;
         }
         for (int i = 0; i < root.getChildCount(); i++) {
             if (treeContains(root.getChild(i), needles)) return true;
@@ -589,7 +724,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
     private static AccessibilityNodeInfo clickableAncestor(AccessibilityNodeInfo node) {
         AccessibilityNodeInfo current = node;
-        for (int i = 0; current != null && i < 6; i++) {
+        for (int i = 0; current != null && i < 10; i++) {
             if (current.isClickable() && current.isEnabled()) return current;
             current = current.getParent();
         }
@@ -609,7 +744,12 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
     }
 
     private static String normalize(String value) {
-        return clean(value).toLowerCase(Locale.ROOT);
+        if (value == null) return "";
+        String s = clean(value)
+                .replace('\u00A0', ' ')
+                .replace("\u2026", "...");
+        s = s.toLowerCase(Locale.ROOT);
+        return s.replaceAll("\\s+", " ");
     }
 
     private void resetSession() {
