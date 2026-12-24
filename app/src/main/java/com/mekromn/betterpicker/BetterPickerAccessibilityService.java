@@ -51,6 +51,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
     private String filesLabel;
 
     private long ownClickValidUntilMs;
+    private long ownClickTimeMs;
     private String ownClickViewId;
     private String ownClickLabel;
 
@@ -78,7 +79,6 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         if (phase == APPLIED) return;
 
         if (phase == ABORTED) {
-            // Если открылось новое окно/диалог — даём сессии шанс перезапуститься
             if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 beginSession(pkg);
             }
@@ -89,7 +89,6 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                 && event.getEventType() == AccessibilityEvent.TYPE_VIEW_CLICKED
                 && !isOurOwnClickEvent(event)) {
             diag("USER_CLICK -> reset action window");
-            // Не убиваем сессию насовсем, просто возвращаемся к ожиданию
             phase = WAIT_LOCATION;
             actionWindowStartedMs = 0;
             retryAttempt = 0;
@@ -121,6 +120,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         actionWindowStartedMs = 0;
         exitMisses = 0;
         ownClickValidUntilMs = 0;
+        ownClickTimeMs = 0;
         ownClickViewId = null;
         ownClickLabel = null;
         documentsPackage = pkg;
@@ -198,7 +198,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             }
             if (openSort != null) {
                 if (clickNode(openSort)) {
-                    diag("CLICK_SORT_ENTRY (already open)");
+                    diag("CLICK_SORT_ENTRY (already open) label=" + nodeLabel(openSort));
                     phase = FIND_MODIFIED;
                     retryAttempt = 0;
                     scheduleRetry();
@@ -215,49 +215,26 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
                         "com.google.android.documentsui:id/option_menu_sort",
                         "com.android.documentsui:id/option_menu_sort");
                 if (directSort == null) {
-                    directSort = findExact(root,
-                            "Sort by", "Sort by...", "Sort by…",
-                            "Сортировать...", "Сортировать…", "Сортировать", "Сортировка");
+                    directSort = findClickableDescContaining(root, "сортиров");
                 }
                 if (directSort != null) break;
             }
             if (clickNode(directSort)) {
-                diag("CLICK_DIRECT_SORT");
+                diag("CLICK_DIRECT_SORT label=" + nodeLabel(directSort));
                 phase = FIND_MODIFIED;
                 retryAttempt = 0;
                 scheduleRetry();
                 return;
             }
 
-            // 3. Кнопка overflow (⋮) по ID / тексту
-            AccessibilityNodeInfo overflow = null;
-            for (AccessibilityNodeInfo root : roots) {
-                overflow = firstById(root,
-                        "com.google.android.documentsui:id/action_menu_overflow",
-                        "com.android.documentsui:id/action_menu_overflow",
-                        "com.google.android.documentsui:id/menu_overflow",
-                        "com.android.documentsui:id/menu_overflow",
-                        "android:id/action_menu_overflow");
-                if (overflow == null) {
-                    overflow = findExact(root,
-                            "More options", "More options button",
-                            "Дополнительные параметры", "Доп. параметры",
-                            "Больше параметров", "Другие параметры",
-                            "Ещё", "Еще", "Меню");
-                }
-                if (overflow != null) break;
-            }
-
-            // 4. Геометрический fallback: крайняя правая кликабельная кнопка в верхней панели
-            if (overflow == null) {
-                PrimaryWindow primary = getPrimaryDocumentsUiWindow();
-                if (primary != null && primary.root != null) {
-                    overflow = findTopRightOverflow(primary.root);
-                }
-            }
-
+            // 3. Кнопка overflow (⋮)
+            AccessibilityNodeInfo overflow = findOverflowButton(roots);
             if (clickNode(overflow)) {
-                diag("CLICK_OVERFLOW id=" + (overflow == null ? "geo" : overflow.getViewIdResourceName()));
+                Rect b = new Rect();
+                overflow.getBoundsInScreen(b);
+                diag("CLICK_OVERFLOW id=" + overflow.getViewIdResourceName()
+                        + " label=" + nodeLabel(overflow)
+                        + " bounds=" + b.toShortString());
                 phase = FIND_SORT_ENTRY;
                 retryAttempt = 0;
                 scheduleRetry();
@@ -303,6 +280,48 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         }
     }
 
+    private AccessibilityNodeInfo findOverflowButton(List<AccessibilityNodeInfo> roots) {
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo n = firstById(root,
+                    "com.google.android.documentsui:id/action_menu_overflow",
+                    "com.android.documentsui:id/action_menu_overflow",
+                    "com.google.android.documentsui:id/menu_overflow",
+                    "com.android.documentsui:id/menu_overflow",
+                    "android:id/action_menu_overflow");
+            if (n != null) return n;
+        }
+
+        String[] exact = {
+                "More options", "More options button", "Overflow",
+                "Дополнительные параметры", "Доп. параметры", "Дополнительно",
+                "Больше параметров", "Другие параметры", "Больше",
+                "Ещё", "Еще", "Меню", "Параметры", "Опции", "Показать меню"
+        };
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo n = findExact(root, exact);
+            if (n != null && isIconLike(n)) return n;
+        }
+
+        for (AccessibilityNodeInfo root : roots) {
+            AccessibilityNodeInfo n = findClickableDescContaining(root,
+                    "дополнительн", "больше параметр", "другие параметр",
+                    "показать меню", "more option", "overflow");
+            if (n != null && isIconLike(n)) return n;
+        }
+
+        PrimaryWindow primary = getPrimaryDocumentsUiWindow();
+        if (primary != null && primary.root != null) {
+            return findTopRightOverflow(primary.root);
+        }
+        return null;
+    }
+
+    private static boolean isIconLike(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        CharSequence text = node.getText();
+        return text == null || text.length() == 0;
+    }
+
     private AccessibilityNodeInfo findSortMenuEntry(AccessibilityNodeInfo root) {
         AccessibilityNodeInfo n = findExact(root,
                 "Sort by...", "Sort by…", "Sort by",
@@ -323,19 +342,24 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         root.getBoundsInScreen(rootRect);
         if (rootRect.width() <= 0 || rootRect.height() <= 0) return null;
 
-        int maxTop = rootRect.top + (int) (rootRect.height() * 0.18);
-        int minRight = rootRect.left + (int) (rootRect.width() * 0.75);
+        int maxBottom = rootRect.top + (int) (rootRect.height() * 0.13);
+        int minRight = rootRect.left + (int) (rootRect.width() * 0.80);
+        int maxWidth = (int) (rootRect.width() * 0.25);
+        int maxHeight = (int) (rootRect.height() * 0.09);
 
         List<AccessibilityNodeInfo> candidates = new ArrayList<>();
-        collectTopRightClickable(root, rootRect, maxTop, minRight, candidates);
+        collectTopRightClickable(root, rootRect, maxBottom, minRight,
+                maxWidth, maxHeight, candidates);
 
         AccessibilityNodeInfo best = null;
-        int bestRight = -1;
+        int bestScore = Integer.MIN_VALUE;
         for (AccessibilityNodeInfo c : candidates) {
             Rect r = new Rect();
             c.getBoundsInScreen(r);
-            if (r.right > bestRight) {
-                bestRight = r.right;
+            boolean noText = c.getText() == null || c.getText().length() == 0;
+            int score = (noText ? 10000 : 0) + r.right - r.top;
+            if (score > bestScore) {
+                bestScore = score;
                 best = c;
             }
         }
@@ -345,22 +369,31 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
     private void collectTopRightClickable(
             AccessibilityNodeInfo node,
             Rect rootRect,
-            int maxTop,
+            int maxBottom,
             int minRight,
+            int maxWidth,
+            int maxHeight,
             List<AccessibilityNodeInfo> out) {
         if (node == null) return;
         Rect r = new Rect();
         node.getBoundsInScreen(r);
 
+        boolean noText = node.getText() == null || node.getText().length() == 0;
         if (node.isClickable() && node.isVisibleToUser() && node.isEnabled()
-                && r.top <= maxTop && r.right >= minRight
+                && noText
+                && r.top >= rootRect.top
+                && r.bottom <= maxBottom
+                && r.right >= minRight
+                && r.right <= rootRect.right + 10
                 && r.width() > 0 && r.height() > 0
-                && r.right <= rootRect.right + 10) {
+                && r.width() <= maxWidth
+                && r.height() <= maxHeight) {
             out.add(node);
         }
 
         for (int i = 0; i < node.getChildCount(); i++) {
-            collectTopRightClickable(node.getChild(i), rootRect, maxTop, minRight, out);
+            collectTopRightClickable(node.getChild(i), rootRect, maxBottom,
+                    minRight, maxWidth, maxHeight, out);
         }
     }
 
@@ -401,9 +434,7 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
     private int detectCurrentLocation() {
         PrimaryWindow primary = getPrimaryDocumentsUiWindow();
-        if (primary == null) {
-            return LOCATION_UNKNOWN;
-        }
+        if (primary == null) return LOCATION_UNKNOWN;
 
         String title = "";
         if (primary.root != null) {
@@ -688,16 +719,26 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
 
         ownClickViewId = node.getViewIdResourceName();
         ownClickLabel = nodeLabel(node);
-        ownClickValidUntilMs = SystemClock.uptimeMillis() + 1000;
+        ownClickTimeMs = SystemClock.uptimeMillis();
+        ownClickValidUntilMs = ownClickTimeMs + 1000;
         boolean clicked = node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
         if (!clicked) clearOwnClickMarker();
         return clicked;
     }
 
     private boolean isOurOwnClickEvent(AccessibilityEvent event) {
-        if (SystemClock.uptimeMillis() > ownClickValidUntilMs) return false;
+        long now = SystemClock.uptimeMillis();
+        if (now > ownClickValidUntilMs) return false;
+
         AccessibilityNodeInfo source = event.getSource();
-        if (source == null) return false;
+        if (source == null) {
+            // Синтетический клик по узлу без текста/ID: игнорируем короткое эхо-событие
+            if (now - ownClickTimeMs < 400) {
+                clearOwnClickMarker();
+                return true;
+            }
+            return false;
+        }
 
         AccessibilityNodeInfo current = source;
         for (int i = 0; current != null && i < 4; i++) {
@@ -715,11 +756,19 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
             }
             current = current.getParent();
         }
+
+        if (ownClickViewId == null
+                && (ownClickLabel == null || ownClickLabel.isEmpty())
+                && now - ownClickTimeMs < 400) {
+            clearOwnClickMarker();
+            return true;
+        }
         return false;
     }
 
     private void clearOwnClickMarker() {
         ownClickValidUntilMs = 0;
+        ownClickTimeMs = 0;
         ownClickViewId = null;
         ownClickLabel = null;
     }
@@ -819,6 +868,29 @@ public final class BetterPickerAccessibilityService extends AccessibilityService
         }
         for (int i = 0; i < root.getChildCount(); i++) {
             AccessibilityNodeInfo hit = findClickableContaining(root.getChild(i), needle);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo findClickableDescContaining(
+            AccessibilityNodeInfo root, String... needles) {
+        if (root == null) return null;
+
+        CharSequence desc = root.getContentDescription();
+        String normDesc = normalize(desc == null ? "" : desc.toString());
+        if (!normDesc.isEmpty()) {
+            for (String needle : needles) {
+                String n = normalize(needle);
+                if (!n.isEmpty() && normDesc.contains(n)) {
+                    AccessibilityNodeInfo clickable = clickableAncestor(root);
+                    if (clickable != null && clickable.isVisibleToUser()) return clickable;
+                }
+            }
+        }
+
+        for (int i = 0; i < root.getChildCount(); i++) {
+            AccessibilityNodeInfo hit = findClickableDescContaining(root.getChild(i), needles);
             if (hit != null) return hit;
         }
         return null;
