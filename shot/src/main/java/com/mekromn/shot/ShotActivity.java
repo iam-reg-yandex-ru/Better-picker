@@ -70,6 +70,7 @@ public final class ShotActivity extends Activity {
 
     private boolean autoRunOnGrant = false;
     private boolean autoRunDone = false;
+    private boolean finishing = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -84,6 +85,7 @@ public final class ShotActivity extends Activity {
                 runShot();
             } else {
                 appendLog("Нужен доступ к файлам. Нажмите «Разрешить доступ».");
+                appendLog("После выдачи доступа приложение автоматически выполнит выстрел.");
             }
         }
 
@@ -95,7 +97,7 @@ public final class ShotActivity extends Activity {
         super.onResume();
         updatePermissionUi();
 
-        if (autoRunOnGrant && hasStorageAccess() && !autoRunDone) {
+        if (autoRunOnGrant && hasStorageAccess() && !autoRunDone && !finishing) {
             autoRunOnGrant = false;
             autoRunDone = true;
             runShot();
@@ -114,7 +116,7 @@ public final class ShotActivity extends Activity {
         updatePermissionUi();
 
         if (requestCode == REQ_STORAGE && hasStorageAccess()
-                && autoRunOnGrant && !autoRunDone) {
+                && autoRunOnGrant && !autoRunDone && !finishing) {
             autoRunOnGrant = false;
             autoRunDone = true;
             runShot();
@@ -198,7 +200,7 @@ public final class ShotActivity extends Activity {
             permissionButton.setVisibility(ok ? View.GONE : View.VISIBLE);
         }
         if (shotButton != null) {
-            shotButton.setEnabled(ok && !running.get());
+            shotButton.setEnabled(ok && !running.get() && !finishing);
         }
     }
 
@@ -242,7 +244,9 @@ public final class ShotActivity extends Activity {
 
         if (!running.compareAndSet(false, true)) return;
 
-        runOnUiThread(() -> shotButton.setEnabled(false));
+        runOnUiThread(() -> {
+            if (shotButton != null) shotButton.setEnabled(false);
+        });
 
         executor.execute(() -> {
             int code;
@@ -254,9 +258,28 @@ public final class ShotActivity extends Activity {
                 code = 1;
             } finally {
                 running.set(false);
-                runOnUiThread(this::updatePermissionUi);
             }
+
             appendLog("Код завершения: " + code);
+
+            boolean stay = !hasStorageAccess()
+                    || emptyMarker.exists()
+                    || errorMarker.exists();
+
+            if (stay) {
+                runOnUiThread(this::updatePermissionUi);
+            } else {
+                finishQuietly();
+            }
+        });
+    }
+
+    private void finishQuietly() {
+        runOnUiThread(() -> {
+            if (finishing) return;
+            finishing = true;
+            updatePermissionUi();
+            finish();
         });
     }
 
