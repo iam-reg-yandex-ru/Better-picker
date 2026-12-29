@@ -1,0 +1,29 @@
+name: Shot
+
+on:
+  push:
+    paths:
+      - 'shot/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - '.github/workflows/shot.yml'
+      - '.github/workflows/android-app-build.yml'
+  pull_request:
+    paths:
+      - 'shot/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - '.github/workflows/shot.yml'
+      - '.github/workflows/android-app-build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: ./.github/workflows/android-app-build.yml
+    with:
+      app_module: shot
+      artifact_name: Shot-debug
+      expected_package: com.mekromn.shot
+      expected_version_code: '1'
+      signing_cache_key: shot-signing-key-v1
+      apk_glob: shot/build/outputs/apk/debug/*.apk
