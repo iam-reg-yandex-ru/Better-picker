@@ -1,0 +1,29 @@
+name: Better Picker
+
+on:
+  push:
+    paths:
+      - 'app/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - '.github/workflows/betterpicker.yml'
+      - '.github/workflows/android-app-build.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - '.github/workflows/betterpicker.yml'
+      - '.github/workflows/android-app-build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: ./.github/workflows/android-app-build.yml
+    with:
+      app_module: app
+      artifact_name: BetterPicker-debug
+      expected_package: com.mekromn.betterpicker
+      expected_version_code: '1000000'
+      signing_cache_key: better-picker-signing-key-v2
+      apk_glob: app/build/outputs/apk/debug/app-debug.apk
